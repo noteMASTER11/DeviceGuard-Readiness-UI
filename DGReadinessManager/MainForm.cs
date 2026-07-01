@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -12,7 +13,7 @@ namespace DGReadinessManager
     internal sealed class MainForm : Form
     {
         private readonly DataGridView statusGrid = new DataGridView();
-        private readonly TextBox logTextBox = new TextBox();
+        private readonly RichTextBox logTextBox = new RichTextBox();
         private readonly CheckBox deviceGuardCheckBox = new CheckBox();
         private readonly CheckBox credentialGuardCheckBox = new CheckBox();
         private readonly CheckBox hvciCheckBox = new CheckBox();
@@ -28,6 +29,17 @@ namespace DGReadinessManager
         private readonly PowerShellRunner runner = new PowerShellRunner();
 
         private CancellationTokenSource activeOperation;
+
+        private enum LogKind
+        {
+            Normal,
+            Muted,
+            Header,
+            Success,
+            Warning,
+            Error,
+            Command
+        }
 
         public MainForm()
         {
@@ -241,11 +253,13 @@ namespace DGReadinessManager
             root.Controls.Add(logHeader, 0, 3);
 
             logTextBox.Dock = DockStyle.Fill;
-            logTextBox.Multiline = true;
-            logTextBox.ScrollBars = ScrollBars.Both;
+            logTextBox.ScrollBars = RichTextBoxScrollBars.Both;
             logTextBox.WordWrap = false;
             logTextBox.ReadOnly = true;
             logTextBox.Font = new Font("Consolas", 9F);
+            logTextBox.BackColor = Color.FromArgb(250, 250, 250);
+            logTextBox.BorderStyle = BorderStyle.FixedSingle;
+            logTextBox.HideSelection = false;
             root.Controls.Add(logTextBox, 0, 4);
         }
 
@@ -295,7 +309,7 @@ namespace DGReadinessManager
             {
                 if (activeOperation != null)
                 {
-                    AppendLog("Запрошена остановка операции.");
+                    AppendLog("Запрошена остановка операции.", LogKind.Warning);
                     activeOperation.Cancel();
                 }
             };
@@ -324,7 +338,7 @@ namespace DGReadinessManager
             }
             catch (Exception ex)
             {
-                AppendLog("Не удалось обновить состояние: " + ex.Message);
+                AppendLog("Не удалось обновить состояние: " + ex.Message, LogKind.Error);
                 statusLabel.Text = "Ошибка обновления";
             }
             finally
@@ -392,7 +406,7 @@ namespace DGReadinessManager
             activeOperation = new CancellationTokenSource();
             SetBusy(true, title + "...");
             AppendLog("");
-            AppendLog("=== " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " | " + title + " | " + DescribeSelection() + " ===");
+            AppendLog(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " | " + title + " | " + DescribeSelection(), LogKind.Header);
 
             try
             {
@@ -401,24 +415,24 @@ namespace DGReadinessManager
                     activeOperation.Token.ThrowIfCancellationRequested();
 
                     AppendLog("");
-                    AppendLog("Команда: " + string.Join(" ", args.ToArray()));
+                    AppendLog("Параметры запуска: " + string.Join(" ", args.ToArray()), LogKind.Command);
 
                     CommandResult result = await runner.RunScriptAsync(
                         scriptPath,
                         args,
-                        AppendLogFromWorker,
+                        AppendToolLogFromWorker,
                         activeOperation.Token);
 
-                    AppendLog("Код завершения: " + result.ExitCode);
+                    AppendLog("Код завершения: " + result.ExitCode, result.ExitCode == 0 ? LogKind.Success : LogKind.Error);
                 }
             }
             catch (OperationCanceledException)
             {
-                AppendLog("Операция остановлена.");
+                AppendLog("Операция остановлена.", LogKind.Warning);
             }
             catch (Exception ex)
             {
-                AppendLog("Операция завершилась ошибкой: " + ex.Message);
+                AppendLog("Операция завершилась ошибкой: " + ex.Message, LogKind.Error);
                 MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -553,7 +567,7 @@ namespace DGReadinessManager
             }
         }
 
-        private void AppendLogFromWorker(string line)
+        private void AppendToolLogFromWorker(string line)
         {
             if (IsDisposed)
             {
@@ -562,22 +576,170 @@ namespace DGReadinessManager
 
             if (InvokeRequired)
             {
-                BeginInvoke(new Action<string>(AppendLog), line);
+                BeginInvoke(new Action<string>(AppendToolLog), line);
             }
             else
             {
-                AppendLog(line);
+                AppendToolLog(line);
             }
         }
 
         private void AppendLog(string line)
         {
+            AppendLog(line, LogKind.Normal);
+        }
+
+        private void AppendLog(string line, LogKind kind)
+        {
             if (logTextBox.TextLength > 0)
             {
-                logTextBox.AppendText(Environment.NewLine);
+                AppendColoredText(Environment.NewLine, LogKind.Normal);
             }
 
-            logTextBox.AppendText(line);
+            AppendColoredText(line, kind);
+        }
+
+        private void AppendToolLog(string rawLine)
+        {
+            string line = NormalizeToolLogLine(rawLine);
+            if (string.IsNullOrWhiteSpace(line) || ShouldSkipToolLogLine(line))
+            {
+                return;
+            }
+
+            AppendLog(line, ClassifyToolLogLine(line));
+        }
+
+        private void AppendColoredText(string text, LogKind kind)
+        {
+            logTextBox.SelectionStart = logTextBox.TextLength;
+            logTextBox.SelectionLength = 0;
+            logTextBox.SelectionColor = GetLogColor(kind);
+            logTextBox.SelectionFont = GetLogFont(kind);
+            logTextBox.AppendText(text);
+            logTextBox.SelectionColor = logTextBox.ForeColor;
+            logTextBox.SelectionFont = logTextBox.Font;
+            logTextBox.ScrollToCaret();
+        }
+
+        private Font GetLogFont(LogKind kind)
+        {
+            if (kind == LogKind.Header)
+            {
+                return new Font(logTextBox.Font, FontStyle.Bold);
+            }
+
+            return logTextBox.Font;
+        }
+
+        private static Color GetLogColor(LogKind kind)
+        {
+            switch (kind)
+            {
+                case LogKind.Header:
+                    return Color.FromArgb(45, 74, 120);
+                case LogKind.Success:
+                    return Color.FromArgb(20, 120, 62);
+                case LogKind.Warning:
+                    return Color.FromArgb(156, 93, 0);
+                case LogKind.Error:
+                    return Color.FromArgb(180, 42, 42);
+                case LogKind.Command:
+                    return Color.FromArgb(95, 95, 95);
+                case LogKind.Muted:
+                    return Color.FromArgb(120, 120, 120);
+                default:
+                    return Color.FromArgb(35, 35, 35);
+            }
+        }
+
+        private static string NormalizeToolLogLine(string rawLine)
+        {
+            string line = (rawLine ?? string.Empty).Trim();
+            Match stepMatch = Regex.Match(line, @"^=+\s*Step\s+(\d+)\s+(.+?)\s*=+$", RegexOptions.IgnoreCase);
+            if (stepMatch.Success)
+            {
+                return "Шаг " + stepMatch.Groups[1].Value + ": " + stepMatch.Groups[2].Value.Trim();
+            }
+
+            return line;
+        }
+
+        private static bool ShouldSkipToolLogLine(string line)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                return true;
+            }
+
+            string normalized = line.Trim();
+            string lower = normalized.ToLowerInvariant();
+
+            if (normalized.Trim('#', ' ').Length == 0)
+            {
+                return true;
+            }
+
+            return lower.StartsWith("readiness tool version")
+                || lower.StartsWith("tool to check if your device")
+                || lower.StartsWith("os and hardware requirements")
+                || lower.StartsWith("1. os skus:")
+                || lower.StartsWith("2. hardware:")
+                || lower.StartsWith("to learn more please visit:")
+                || lower.StartsWith("to learn more about required hardware")
+                || lower.StartsWith("log file with details is found here:")
+                || lower.StartsWith("usage: dg_readiness")
+                || lower.StartsWith("helpful resources:");
+        }
+
+        private static LogKind ClassifyToolLogLine(string line)
+        {
+            string lower = line.ToLowerInvariant();
+
+            if (lower.Contains("error")
+                || lower.Contains("failed")
+                || lower.Contains("not compatible")
+                || lower.Contains("unsupported")
+                || lower.Contains("absent / not enabled")
+                || lower.Contains("не удалось")
+                || lower.Contains("ошибка"))
+            {
+                return LogKind.Error;
+            }
+
+            if (lower.Contains("warning")
+                || lower.Contains("please reboot")
+                || lower.Contains("please restart")
+                || lower.Contains("please disable")
+                || lower.Contains("please check")
+                || lower.Contains("not fully compatible")
+                || lower.Contains("not enabled")
+                || lower.Contains("not running"))
+            {
+                return LogKind.Warning;
+            }
+
+            if (lower.Contains("success")
+                || lower.Contains("successful")
+                || lower.Contains("can be enabled")
+                || lower.Contains("ready")
+                || lower.Contains("enabled and running")
+                || lower.Contains("operation completed successfully"))
+            {
+                return LogKind.Success;
+            }
+
+            if (lower.StartsWith("шаг ")
+                || lower.StartsWith("checking ")
+                || lower.StartsWith("enabling ")
+                || lower.StartsWith("disabling ")
+                || lower.StartsWith("setting ")
+                || lower.StartsWith("deleting "))
+            {
+                return LogKind.Command;
+            }
+
+            return LogKind.Normal;
         }
 
         private void RestartComputerWithConfirmation()
